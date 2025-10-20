@@ -26,6 +26,7 @@ import datetime
 import argparse
 import unicodedata
 import openpyxl
+from typing import List
 from pathlib import Path
 from collections import Counter
 
@@ -217,8 +218,11 @@ def inject_questions_into_node(node, raw_question_str, raw_answer_str, answers_d
         if qtype in {"unique_choice", "multiple_choice"}:
             choices = []
             for j, choice in enumerate(answer_meta["choices"]):
-                choice_urn = f"{q_urn}:choice:{j + 1}"
-                choices.append({"urn": choice_urn, "value": choice["value"]})
+                # make a shallow copy so we don't mutate the original dict
+                entry = choice.copy()
+                # overwrite / add the per-question urn
+                entry["urn"] = f"{q_urn}:choice:{j + 1}"
+                choices.append(entry)
             question_entry["choices"] = choices
         question_entry["text"] = question_text
         question_block[q_urn] = question_entry
@@ -422,7 +426,7 @@ def parse_risk_matrix(meta, content_ws, wb):
     return risk_matrix
 
 
-# --- Mapping logic ---------------------------------------------------------------
+# --- Mapping logic ------------------------------------------------------------
 
 
 def revert_relationship(relation: str):
@@ -434,8 +438,47 @@ def revert_relationship(relation: str):
         return relation
 
 
-# --- Main logic ---------------------------------------------------------------
+# --- Extract optional columns for answers -------------------------------------
 
+def _per_choice_lines(data: dict, col: str, n_choices: int, answer_id: str):
+
+    raw = str(data.get(col, "") or "").strip()
+
+    if not raw:
+        return None
+
+    lines: List[str] = []
+
+    # If col == "description", take into consideration the multiline description logic
+    if col.lower() == "description":
+        for desc in raw.split("\n"):
+
+            desc = desc.strip()
+
+            if not desc:
+                continue
+
+            # if line starts with "|", concatenate the whole line with the previous description (without the "|")
+            if desc.startswith("|") and lines:
+                # Multi-line value, append to previous
+                lines[-1] += "\n" + desc[1:].strip()
+            else:
+                lines.append(desc)
+    else:
+        lines = [line.strip() for line in raw.split("\n")]
+
+    if len(lines) == 1:
+        lines *= n_choices
+
+    if len(lines) != n_choices:
+        raise ValueError(
+            f"(answers_definition) Invalid {col} count for answer ID '{answer_id}': "
+            f"{len(lines)} values for {n_choices} choices."
+        )
+
+    return lines
+
+# --- Main logic ---------------------------------------------------------------
 
 def create_library(
     input_file: str, output_file: str, compat_mode: int = 0, verbose: bool = False
@@ -717,6 +760,76 @@ def create_library(
                             else:
                                 choices.append({"urn": "", "value": line})
 
+                        # --- Optional: description ---------------------------
+                        description_lines = _per_choice_lines(data, "description", len(choices), answer_id)
+                        if description_lines:
+                            for i, desc in enumerate(description_lines):
+                                if desc:
+                                    choices[i]["description"] = desc
+
+                        # --- Optional: compute_result -----------------------------------------
+                        compute_lines = _per_choice_lines(data, "compute_result", len(choices), answer_id)
+                        if compute_lines:
+                            for i, val in enumerate(compute_lines):
+                                v = val.lower()
+                                if v not in ("true", "false", "undefined", ""):
+                                    raise ValueError(
+                                        f"(answers_definition) Invalid compute_result value '{val}' "
+                                        f"for answer ID '{answer_id}', choice #{i+1}. Must be 'true', 'false', 'undefined' or empty."
+                                    )
+                                
+                                # Use Boolean instead of string
+                                if v == "undefined" or v == "": v = None
+                                elif v == "true": v = True
+                                elif v == "false": v = False
+                                
+                                if v is not None:
+                                    choices[i]["compute_result"] = v
+
+                        # --- Optional: add_score ----------------------------------------------
+                        score_lines = _per_choice_lines(data, "add_score", len(choices), answer_id)
+                        if score_lines:
+                            for i, val in enumerate(score_lines):
+                                if val:
+                                    try:
+                                        score_to_add = int(val)
+                                        if score_to_add != 0:
+                                            choices[i]["add_score"] = score_to_add
+
+                                    except (TypeError, ValueError):
+                                        raise ValueError(
+                                            f"(answers_definition) Invalid add_score value '{val}' "
+                                            f"for answer ID '{answer_id}', choice #{i+1}. Must be an integer (0 or negative allowed)."
+                                        )
+
+                        # --- Optional: select_implementation_groups ---------------------------
+                        sig_lines = _per_choice_lines(data, "select_implementation_groups", len(choices), answer_id)
+                        if sig_lines:
+                            for i, val in enumerate(sig_lines):
+                                if val:
+                                    groups = [s.strip() for s in val.split(",") if s.strip()]
+                                    
+                                    # If IG for choice == "/undefined", continue
+                                    if len(groups) == 1 and groups[0].lower() == "/undefined":
+                                        continue
+                                    
+                                    if groups:
+                                        choices[i]["select_implementation_groups"] = groups
+
+                        # --- Optional: color ---------------------------------------------------
+                        color_lines = _per_choice_lines(data, "color", len(choices), answer_id)
+                        if color_lines:
+                            for i, val in enumerate(color_lines):
+                                if val:
+                                    if not re.fullmatch(r"#([0-9a-fA-F]{6})", val) and val.lower() != "undefined":
+                                        raise ValueError(
+                                            f"(answers_definition) Invalid color value '{val}' "
+                                            f"for answer ID '{answer_id}', choice #{i+1}. Must match #RRGGBB, be 'undefined' or the cell must be empty."
+                                        )
+                                        
+                                    if val.lower() != 'undefined':
+                                        choices[i]["color"] = val.upper()
+
                         answers_dict[answer_id] = {
                             "type": answer_type,
                             "choices": choices,
@@ -779,6 +892,8 @@ def create_library(
                 if verbose:
                     print(f'💬 ℹ️  No "Score Definition" found')
 
+
+            # [CONTENT] Implementation Groups
             ig_name = meta.get("implementation_groups_definition")
             if ig_name and ig_name in object_blocks:
                 ig_content = object_blocks[ig_name]["content_sheet"]
@@ -798,10 +913,12 @@ def create_library(
                     ig_entry = {
                         "ref_id": str(data.get("ref_id", "")).strip(),
                         "name": str(data.get("name", "")).strip(),
-                        "description": str(data.get("description", "")).strip()
-                        if data.get("description")
-                        else None,
+                        "description": str(data.get("description", "")).strip() if data.get("description") else None,
                     }
+
+                    if data.get("default_selected") is not None:
+                        ig_entry["default_selected"] = bool(data.get("default_selected"))
+                    
                     translations = extract_translations_from_row(ig_header, row)
                     if translations:
                         ig_entry["translations"] = translations
@@ -954,6 +1071,25 @@ def create_library(
                         node["annotation"] = str(data["annotation"]).strip()
                     if "typical_evidence" in data and data["typical_evidence"]:
                         node["typical_evidence"] = str(data["typical_evidence"]).strip()
+                    # Optional: importance: mandatory/recommended/nice to have/undefined or empty (= undefined)
+                    if "importance" in data and data["importance"]:
+                        
+                        importance = str(data["importance"]).strip().lower()
+                        
+                        if importance not in ["mandatory", "recommended", "nice to have", "undefined"]:
+                            raise ValueError(f'(framework_content) Invalid "importance" at row #{row[0].row}: "{data["importance"]}". Must be "mandatory"/"recommended"/"nice to have"/"undefined" or empty.')
+
+                        if importance != "undefined":
+                            node["importance"] = importance
+
+                    # Optional: weight (integer)
+                    if "weight" in data and data["weight"] is not None and str(data["weight"]).strip() != "":
+                        try:
+                            if (w := int(data["weight"])) <= 0:
+                                raise ValueError
+                            node["weight"] = w
+                        except (TypeError, ValueError):
+                            raise ValueError(f"(framework) Invalid weight at row #{row[0].row}: {data["weight"]} — must be a strictly positive integer.")
                     if (
                         "implementation_groups" in data
                         and data["implementation_groups"]
